@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pem
+config.json
+*.fits
+unexpected_payload.bin
