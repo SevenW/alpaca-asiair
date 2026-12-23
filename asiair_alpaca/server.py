@@ -45,6 +45,13 @@ def create_app(cfg: Config) -> Flask:
     logbuf = LogBuffer()
     logging.getLogger().addHandler(logbuf)
 
+    @app.after_request
+    def log_request(resp):
+        if request.path != "/setup/status":                 # polled by the setup page every 1.5 s
+            log.info("%s %s %s -> %s", request.remote_addr, request.method,
+                     request.full_path.rstrip("?"), resp.status_code)
+        return resp
+
     # ---------------------------------------------------------------- helpers
     def prm() -> dict:
         return {k.lower(): v for k, v in request.values.items()}
@@ -131,8 +138,8 @@ def create_app(cfg: Config) -> Flask:
     P["connected"] = put_connected
 
     # camera constants / capabilities
-    G["bayeroffsetx"] = conn(lambda p: 0)
-    G["bayeroffsety"] = conn(lambda p: 0)
+    G["bayeroffsetx"] = conn(lambda p: dev.bayer_offset[0])
+    G["bayeroffsety"] = conn(lambda p: dev.bayer_offset[1])
     G["sensortype"] = conn(lambda p: dev.sensor_type)
     G["sensorname"] = conn(lambda p: dev.info.name)
     G["cameraxsize"] = conn(lambda p: dev.info.width)
@@ -149,8 +156,8 @@ def create_app(cfg: Config) -> Flask:
     G["canstopexposure"] = conn(lambda p: False)
     G["canfastreadout"] = conn(lambda p: False)
     G["canpulseguide"] = conn(lambda p: False)
-    G["cangetcoolerpower"] = conn(lambda p: False)
-    G["cansetccdtemperature"] = conn(lambda p: False)
+    G["cangetcoolerpower"] = conn(lambda p: dev.info.has_cooler)
+    G["cansetccdtemperature"] = conn(lambda p: dev.info.has_cooler)
     G["hasshutter"] = conn(lambda p: False)
     G["exposuremin"] = conn(lambda p: dev.exposure_min)
     G["exposuremax"] = conn(lambda p: dev.exposure_max)
@@ -162,23 +169,49 @@ def create_app(cfg: Config) -> Flask:
     G["gains"] = notimpl
     G["offsets"] = notimpl
     G["heatsinktemperature"] = notimpl
-    G["coolerpower"] = notimpl
-    G["cooleron"] = conn(lambda p: False)
+
+    def cooler_get(fn):
+        def f(p):
+            dev.require_connected()
+            if not dev.info.has_cooler:
+                raise AlpacaError(NOT_IMPLEMENTED, "this camera has no cooler")
+            try:
+                return fn()
+            except AirError as e:
+                raise AlpacaError(UNSPECIFIED, str(e))
+        return f
+
+    G["cooleron"] = cooler_get(lambda: dev.cam.cooler_on())
+    G["coolerpower"] = cooler_get(lambda: dev.cam.cooler_power())
+    G["setccdtemperature"] = cooler_get(lambda: dev.cam.target_temp())
     G["ispulseguiding"] = conn(lambda p: False)
+
+    def put_cooleron(p):
+        cooler_get(lambda: None)(p)
+        on = as_bool(p.get("cooleron", ""))
+        try:
+            dev.cam.set_cooler(on)
+        except AirError as e:
+            raise AlpacaError(UNSPECIFIED, str(e))
+    P["cooleron"] = put_cooleron
+
+    def put_settemp(p):
+        cooler_get(lambda: None)(p)
+        t = as_float(p, "setccdtemperature")
+        lo, hi = dev.cam.control_range("TargetTemp", (-40, 30))
+        if not lo <= t <= hi:
+            raise AlpacaError(INVALID_VALUE, f"target temperature must be {lo}..{hi} C")
+        try:
+            dev.cam.set_target_temp(t)
+        except AirError as e:
+            raise AlpacaError(UNSPECIFIED, str(e))
+    P["setccdtemperature"] = put_settemp
 
     def put_readoutmode(p):
         dev.require_connected()
         if as_int(p, "readoutmode") != 0:
             raise AlpacaError(INVALID_VALUE, "only readout mode 0 exists")
     P["readoutmode"] = put_readoutmode
-
-    def put_cooleron(p):
-        dev.require_connected()
-        if as_bool(p.get("cooleron", "")):
-            raise AlpacaError(NOT_IMPLEMENTED, "this camera has no cooler")
-    P["cooleron"] = put_cooleron
-    P["setccdtemperature"] = notimpl
-    G["setccdtemperature"] = notimpl
 
     def get_temp(p):
         dev.require_connected()
@@ -438,7 +471,10 @@ def start_discovery(port: int) -> None:
             return
         while True:
             data, addr = s.recvfrom(256)
-            if data.strip().lower().startswith(b"alpacadiscovery1"):
+            ok = data.strip().lower().startswith(b"alpacadiscovery1")
+            log.info("discovery request from %s:%d (%r) -> %s", addr[0], addr[1], data[:24],
+                     "replied" if ok else "ignored")
+            if ok:
                 s.sendto(('{"AlpacaPort":%d}' % port).encode(), addr)
     threading.Thread(target=loop, daemon=True, name="discovery").start()
 

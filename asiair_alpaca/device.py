@@ -116,7 +116,12 @@ class CameraDevice:
 
     @property
     def sensor_type(self) -> int:
-        return 2 if self.info.is_color else 0           # 2 = RGGB Bayer (BayerOffset 0,0)
+        return 2 if self.info.is_color else 0           # 2 = RGGB; the actual pattern is in bayer_offset
+
+    @property
+    def bayer_offset(self) -> tuple:
+        # Alpaca: type RGGB + offset (x,y) describes the real pattern
+        return {"RGGB": (0, 0), "GRBG": (1, 0), "GBRG": (0, 1), "BGGR": (1, 1)}.get(self.info.bayer, (0, 0))
 
     @property
     def exposure_min(self) -> float:

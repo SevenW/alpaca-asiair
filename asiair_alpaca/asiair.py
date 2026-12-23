@@ -314,6 +314,15 @@ def _to_array(hdr: dict, raw: bytes) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------- camera
+_BAYER = {"RG": "RGGB", "BG": "BGGR", "GR": "GRBG", "GB": "GBRG"}
+
+
+def normalize_bayer(s: str) -> str:
+    """The Air reports 2-letter patterns ('RG' for the ASI183MC); FITS/ASCOM want the 4-letter one."""
+    s = (s or "").strip().upper()
+    return _BAYER.get(s, s)
+
+
 @dataclass
 class CameraInfo:
     name: str = ""
@@ -397,10 +406,10 @@ class AsiairCamera:
             if ci.get("chip_size"):
                 i.width, i.height = ci["chip_size"][:2]
             i.pixel_um = float(ci.get("pixel_size_um", i.pixel_um))
-            i.unity_gain = int(ci.get("unity_gain", i.unity_gain))
+            i.unity_gain = int(ci.get("unity_gain") or i.unity_gain)   # Air reports 0 on the 183: keep default 111
             i.has_cooler = bool(ci.get("has_cooler", i.has_cooler))
             i.is_color = bool(ci.get("is_color", i.is_color))
-            i.bayer = str(ci.get("debayer_pattern") or i.bayer)
+            i.bayer = normalize_bayer(str(ci.get("debayer_pattern") or i.bayer))
             bins = ci.get("bins")
             if isinstance(bins, list) and bins:
                 i.max_bin = int(max(bins))
@@ -453,6 +462,22 @@ class AsiairCamera:
             return None if v is None else float(v) / 10.0
         except AirError:
             return None
+
+    # -- cooler (ASI183MC Pro: controls CoolerOn, TargetTemp [C], CoolPowerPerc [%])
+    def cooler_on(self) -> bool:
+        return bool(self.get_control("CoolerOn"))
+
+    def set_cooler(self, on: bool) -> None:
+        self.set_control("CoolerOn", 1 if on else 0)
+
+    def target_temp(self) -> float:
+        return float(self.get_control("TargetTemp"))
+
+    def set_target_temp(self, celsius: float) -> None:
+        self.set_control("TargetTemp", int(round(celsius)))
+
+    def cooler_power(self) -> float:
+        return float(self.get_control("CoolPowerPerc"))
 
     # -- capture
     def stop(self) -> None:

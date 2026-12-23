@@ -3,8 +3,20 @@
 ASCOM Alpaca server that exposes the camera attached to a ZWO ASIAIR (e.g. ASI183MC) by speaking the
 ASIAIR's own protocol (TCP 4700 JSON-RPC, TCP 4800 image download). Runs on a PC or a Raspberry Pi.
 
-**Status: written from the reference repos, tested only against `tools/fake_asiair.py`. Not yet run
-against a real ASIAIR.** See "Things to verify on hardware".
+**Status: tested on a real ASIAIR + ASI183MC Pro (2026-12-23)** - see "Verified on hardware". Still to
+verify: N.I.N.A. / ASCOM Conformance Checker, light-frame freshness under sky (tests ran with the lens covered).
+
+## Verified on hardware
+
+* RSA handshake with `--key` works; `asiair.local` resolves; no native Alpaca is offered by this Air.
+* Camera is the **ASI183MC Pro (cooled)**: 5496x3672, 2.4 um, Gain 0-270, Offset 0-80, cooler controls
+  `CoolerOn` / `TargetTemp` (C) / `CoolPowerPerc`; `Temperature` is in 0.1 C. The Air reports the Bayer
+  pattern as `RG` (normalised to RGGB) and `unity_gain` 0 (default 111 kept).
+* 4800 `get_current_img` returns a ZIP with raw uint16 (w*h*2 bytes), full resolution on the `preview` page.
+* CLI and Alpaca exposures of 0.01 s, 1 s, 2 s, 5 s and 20 s (beyond the idle timeout) work; abort mid-exposure
+  followed by a new exposure works (no wedge); bin 2 and subframe work. Overhead per frame is about 9-10 s
+  (mostly the ~40 MB download over Wi-Fi).
+* Alpaca cooler properties (CoolerOn, CoolerPower, SetCCDTemperature, CCDTemperature) are read from the device.
 
 ## Install
 
@@ -63,5 +75,5 @@ included here). Calls that time out print a hint about this.
    waits for a frame whose content differs from the previous one; raise `discard_frames` if needed.
 7. **Light=False (dark)**: there is no shutter; the bridge just exposes (cover the scope).
 
-Not implemented: cooling (ASI183MC has none), pulse guiding, readout modes, saving to the Air's storage /
+Not implemented: pulse guiding, readout modes, saving to the Air's storage /
 fetching its FITS over SMB (that would give real ASIAIR headers; possible follow-up).
