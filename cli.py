@@ -18,6 +18,7 @@ import logging
 import os
 import socket
 import sys
+import time
 
 from asiair_alpaca.asiair import AirError, AsiairCamera, AirRPC
 from asiair_alpaca.fits import frame_cards, write_fits
@@ -66,6 +67,53 @@ def cmd_call(cam: AsiairCamera, a) -> None:
         rpc.close()
 
 
+def cmd_power_probe(cam: AsiairCamera, a) -> None:
+    """Find the pi_output_set2 key of each power output by switching it on briefly and reading back.
+
+    The Air silently ignores unknown keys, so a key only counts if the read-back shows the output changed.
+    Each trial switches an output ON for ~1 s at its stored value, then OFF again. Needs --yes.
+    """
+    if not a.yes:
+        print("power-probe briefly switches outputs ON (dew heaters at their stored PWM %, flat panel light).")
+        print("Disconnect anything that must not be powered, then re-run with --yes.")
+        return
+    rpc = AirRPC(a.host, a.port, a.key or "")
+    try:
+        orig = rpc.call("pi_output_get2")
+        found = {}
+        for i, o in enumerate(orig):
+            if a.output is not None and i != a.output:
+                continue
+            t = o["type"]
+            n = [k for k, x in enumerate(orig) if x["type"] == t].index(i)
+            cands = [t] if n == 0 else []
+            cands += [f"{t}{n+1}", f"{t}_{n+1}", f"{t}{n}", f"{t}_{n}", f"{t}_{chr(97+n)}"]
+            cands += [t] if n else []
+            for key in dict.fromkeys(cands):
+                before = rpc.call("pi_output_get2")
+                rpc.call("pi_output_set2", {key: {"state": True, "value": o["value"]}})
+                time.sleep(0.6)
+                after = rpc.call("pi_output_get2")
+                changed = [k for k in range(len(after)) if after[k]["state"] != before[k]["state"]]
+                if changed:
+                    rpc.call("pi_output_set2", {key: {"state": False, "value": o["value"]}})   # undo at once
+                    time.sleep(0.4)
+                    print(f"output {i} ({t}): key '{key}' changed output(s) {changed}")
+                    if changed == [i]:
+                        found[i] = key
+                        break
+                else:
+                    print(f"output {i} ({t}): key '{key}' had no effect")
+            else:
+                print(f"output {i} ({t}): no working key found")
+        final = rpc.call("pi_output_get2")
+        print("outputs restored:", all(final[k]["state"] == orig[k]["state"] for k in range(len(orig))))
+        keys = [found.get(i, "") for i in range(len(orig))]
+        print("\nsuggested switch_keys:", ",".join(keys), " (paste into the setup page, 'Power output keys')")
+    finally:
+        rpc.close()
+
+
 def cmd_discover(a) -> None:
     """Alpaca UDP discovery (port 32227) - reveals native Alpaca on the Air if present."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -104,6 +152,9 @@ def main() -> int:
     c.add_argument("--bin", type=int, default=1)
     c.add_argument("--dark", action="store_true", help="label the FITS IMAGETYP as Dark")
     c.add_argument("--out", required=True)
+    pp = sub.add_parser("power-probe", help="find the write key of each power output (switches them briefly)")
+    pp.add_argument("--yes", action="store_true", help="confirm that briefly powering the outputs is OK")
+    pp.add_argument("--output", type=int, help="only this output index (0-3)")
     k = sub.add_parser("call")
     k.add_argument("method")
     k.add_argument("params", nargs="?", default="[]")
@@ -117,7 +168,8 @@ def main() -> int:
         ap.error("--host (or ASIAIR_HOST) is required")
     cam = AsiairCamera(a.host, a.key, a.camera, a.page, a.port, a.image_port)
     try:
-        {"info": cmd_info, "capture": cmd_capture, "stop": cmd_stop, "call": cmd_call}[a.cmd](cam, a)
+        {"info": cmd_info, "capture": cmd_capture, "stop": cmd_stop, "call": cmd_call,
+         "power-probe": cmd_power_probe}[a.cmd](cam, a)
     except AirError as e:
         print(f"ASIAIR error: {e}", file=sys.stderr)
         return 1

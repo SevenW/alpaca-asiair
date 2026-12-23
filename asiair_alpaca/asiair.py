@@ -358,7 +358,8 @@ class AsiairCamera:
 
     def __init__(self, host: str, key_path: str = "", camera_match: str = "",
                  page: str = "preview", rpc_port: int = RPC_PORT, image_port: int = IMAGE_PORT,
-                 discard_frames: int = 0):
+                 discard_frames: int = 0, hub=None):
+        self.hub = hub                     # AirHub: shared 4700 connection; None = own connection
         self.host, self.key_path, self.camera_match = host, key_path, camera_match
         self.page, self.rpc_port, self.image_port = page, rpc_port, image_port
         self.discard_frames = discard_frames
@@ -374,7 +375,7 @@ class AsiairCamera:
 
     def connect(self) -> CameraInfo:
         self.disconnect()
-        self.rpc = AirRPC(self.host, self.rpc_port, self.key_path)
+        self.rpc = self.hub.rpc() if self.hub else AirRPC(self.host, self.rpc_port, self.key_path)
         self.rpc.call("test_connection")
         cams = self.rpc.call("get_connected_cameras") or []
         if not cams:
@@ -423,7 +424,8 @@ class AsiairCamera:
 
     def disconnect(self) -> None:
         if self.rpc:
-            self.rpc.close()
+            if not self.hub:               # a shared connection belongs to the hub
+                self.rpc.close()
             self.rpc = None
 
     def control_range(self, name: str, default: tuple) -> tuple:

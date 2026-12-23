@@ -33,10 +33,11 @@ class AlpacaError(Exception):
 
 
 class CameraDevice:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, hub=None):
         self.cfg = cfg
+        self.hub = hub
         self.cam = AsiairCamera(cfg.asiair_host, cfg.key_path, cfg.camera_match, cfg.page,
-                                cfg.rpc_port, cfg.image_port, cfg.discard_frames)
+                                cfg.rpc_port, cfg.image_port, cfg.discard_frames, hub)
         self.lock = threading.RLock()
         self.state = IDLE
         self.gain = cfg.default_gain
@@ -69,7 +70,7 @@ class CameraDevice:
             self.cam.disconnect()
             self.cfg = cfg
             self.cam = AsiairCamera(cfg.asiair_host, cfg.key_path, cfg.camera_match, cfg.page,
-                                    cfg.rpc_port, cfg.image_port, cfg.discard_frames)
+                                    cfg.rpc_port, cfg.image_port, cfg.discard_frames, self.hub)
             self.gain, self.offset = cfg.default_gain, cfg.default_offset
         if was:
             try:

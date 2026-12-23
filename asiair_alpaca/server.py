@@ -11,6 +11,7 @@ import struct
 import threading
 import uuid
 import zlib
+from types import SimpleNamespace
 
 import numpy as np
 from flask import Flask, Response, jsonify, redirect, request, render_template_string
@@ -21,6 +22,11 @@ from .device import (AlpacaError, CameraDevice, DOWNLOAD, ERROR, EXPOSING, IDLE,
                      NOT_IMPLEMENTED, READING, UNSPECIFIED, WAITING)
 from .fits import fits_bytes, frame_cards
 from .asiair import AirError
+from .alpaca_extra import build_focuser, build_switch, build_telescope
+from .focuser import FocuserDevice
+from .hub import AirHub
+from .mount import MountDevice
+from .power import SwitchDevice
 
 log = logging.getLogger("alpaca")
 
@@ -40,7 +46,10 @@ class LogBuffer(logging.Handler):
 
 def create_app(cfg: Config) -> Flask:
     app = Flask(__name__)
-    dev = CameraDevice(cfg)
+    hub = AirHub(cfg)
+    dev = CameraDevice(cfg, hub)
+    mount, focus, switch = MountDevice(cfg, hub), FocuserDevice(cfg, hub), SwitchDevice(cfg, hub)
+    extra = {"telescope": mount, "focuser": focus, "switch": switch}
     txn = itertools.count(1)
     logbuf = LogBuffer()
     logging.getLogger().addHandler(logbuf)
@@ -114,8 +123,13 @@ def create_app(cfg: Config) -> Flask:
     @app.get("/management/v1/configureddevices")
     def configured():
         name = (dev.info.name or "ASIAIR camera") if dev.connected else "ASIAIR camera"
-        return jsonify(envelope(prm(), [{"DeviceName": name, "DeviceType": "Camera",
-                                         "DeviceNumber": 0, "UniqueID": UNIQUE_ID}]))
+        out = [{"DeviceName": name, "DeviceType": "Camera", "DeviceNumber": 0, "UniqueID": UNIQUE_ID}]
+        for dtype, label in (("telescope", "ASIAIR mount"), ("focuser", "ASIAIR EAF focuser"),
+                             ("switch", "ASIAIR power outputs")):
+            if getattr(cfg, "enable_" + dtype):
+                out.append({"DeviceName": label, "DeviceType": dtype.capitalize(), "DeviceNumber": 0,
+                            "UniqueID": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"asiair-alpaca-{dtype}-0"))})
+        return jsonify(envelope(prm(), out))
 
     # ---------------------------------------------------------------- GET / PUT tables
     G = {}   # property name -> fn(params) -> value
@@ -328,30 +342,41 @@ def create_app(cfg: Config) -> Flask:
             return jsonify(envelope(p, None, e.number, e.message, with_value=False))
 
     # ---------------------------------------------------------------- dispatch
-    def dispatch(table, name, p):
+    def dispatch(table, name, p, is_get):
         fn = table.get(name)
         if fn is None:
             return Response(f"unknown member {name}", status=400)
         try:
             out = fn(p)
-            return jsonify(envelope(p, out, with_value=table is G))
+            return jsonify(envelope(p, out, with_value=is_get))
         except AlpacaError as e:
             return jsonify(envelope(p, None, e.number, e.message, with_value=False))
         except Exception as e:                        # noqa: BLE001
             log.exception("unhandled error in %s", name)
             return jsonify(envelope(p, None, UNSPECIFIED, f"{type(e).__name__}: {e}", with_value=False))
 
-    @app.get("/api/v1/camera/<int:dev_no>/<name>")
-    def api_get(dev_no, name):
-        if dev_no != 0:
-            return Response("no such device", status=400)
-        return dispatch(G, name.lower(), prm())
+    H = SimpleNamespace(as_bool=as_bool, as_int=as_int, as_float=as_float, notimpl=notimpl)
+    tables = {"camera": (G, P),
+              "telescope": build_telescope(mount, H),
+              "focuser": build_focuser(focus, H),
+              "switch": build_switch(switch, H)}
 
-    @app.put("/api/v1/camera/<int:dev_no>/<name>")
-    def api_put(dev_no, name):
-        if dev_no != 0:
-            return Response("no such device", status=400)
-        return dispatch(P, name.lower(), prm())
+    def table_for(dtype, dev_no, which):
+        """Handler table for a device type, or None if unknown/disabled."""
+        dtype = dtype.lower()
+        if dev_no != 0 or dtype not in tables or (dtype != "camera" and not getattr(cfg, "enable_" + dtype)):
+            return None
+        return tables[dtype][which]
+
+    @app.get("/api/v1/<dtype>/<int:dev_no>/<name>")
+    def api_get(dtype, dev_no, name):
+        t = table_for(dtype, dev_no, 0)
+        return dispatch(t, name.lower(), prm(), True) if t is not None else Response("no such device", status=400)
+
+    @app.put("/api/v1/<dtype>/<int:dev_no>/<name>")
+    def api_put(dtype, dev_no, name):
+        t = table_for(dtype, dev_no, 1)
+        return dispatch(t, name.lower(), prm(), False) if t is not None else Response("no such device", status=400)
 
     # ---------------------------------------------------------------- setup UI
     @app.get("/setup")
@@ -368,18 +393,82 @@ def create_app(cfg: Config) -> Flask:
         for key in ("asiair_host", "key_path", "camera_match", "page", "bind", "server_name", "location"):
             if key in f:
                 setattr(cfg, key, f[key].strip())
-        for key in ("rpc_port", "image_port", "discard_frames", "default_gain", "default_offset", "alpaca_port"):
+        for key in ("rpc_port", "mount_port", "image_port", "discard_frames", "default_gain", "default_offset",
+                    "alpaca_port"):
             if key in f and f[key].strip():
                 setattr(cfg, key, int(f[key]))
+        if "form_devices" in f:                                    # checkboxes are absent when unticked
+            for key in ("enable_telescope", "enable_focuser", "enable_switch", "switch_write"):
+                setattr(cfg, key, key in f)
+            for key in ("site_latitude", "site_longitude"):
+                setattr(cfg, key, float(f[key]) if f.get(key, "").strip() else None)
+            for key in ("site_elevation", "min_altitude"):
+                if f.get(key, "").strip():
+                    setattr(cfg, key, float(f[key]))
+            for key in ("focuser_min", "focuser_max"):
+                setattr(cfg, key, int(f[key]) if f.get(key, "").strip() else None)
+            if "switch_keys" in f:
+                cfg.switch_keys = [k.strip() for k in f["switch_keys"].split(",")]
         cfg.save()
+        hub.close()                                                # reconnect with the new host/ports/key
+        for d in extra.values():
+            d.connected = False
         dev.apply_config(cfg)
         return redirect("/setup/v1/camera/0/setup")
+
+    @app.get("/setup/v1/<dtype>/0/setup")
+    def setup_other(dtype):
+        return redirect("/setup/v1/camera/0/setup")
+
+    @app.post("/setup/device")
+    def setup_device():
+        dtype, action = request.form.get("device", ""), request.form.get("action", "")
+        d = extra.get(dtype)
+        if d is None:
+            return jsonify(ok=False, error="unknown device")
+        try:
+            if action == "connect":
+                if not getattr(cfg, "enable_" + dtype):
+                    return jsonify(ok=False, error=f"{dtype} is not enabled: tick it under Devices and Save")
+                d.connect()
+            elif action == "disconnect":
+                d.disconnect()
+            elif action == "abort" and dtype == "telescope":
+                d.abort()
+            elif action == "halt" and dtype == "focuser":
+                d.halt()
+            else:
+                return jsonify(ok=False, error="unknown action")
+            return jsonify(ok=True)
+        except AlpacaError as e:
+            return jsonify(ok=False, error=e.message)
+
+    def _device_status() -> dict:
+        out = {}
+        for dtype, d in extra.items():
+            st = {"enabled": bool(getattr(cfg, "enable_" + dtype)), "connected": bool(d.connected)}
+            if st["connected"]:
+                try:
+                    if dtype == "telescope":
+                        ra, dec, _ = d.ra_dec()
+                        st.update(ra=round(ra, 4), dec=round(dec, 3), slewing=d.slewing, parked=d.at_park,
+                                  tracking=d.tracking(), error=d.last_error)
+                    elif dtype == "focuser":
+                        st.update(position=d.position(), moving=d.is_moving(), max_step=d.max_step)
+                    else:
+                        st.update(outputs=[{"name": d.name(i), "on": d.state(i), "value": d.value(i),
+                                            "writable": d.can_write(i)} for i in range(d.count())])
+                except AlpacaError as e:
+                    st["error"] = e.message
+            out[dtype] = st
+        return out
 
     @app.get("/setup/status")
     def setup_status():
         d = {"connected": dev.connected, "state": dev.state, "gain": dev.gain, "offset": dev.offset,
              "binning": dev.binning, "last_error": dev.last_error, "image_ready": dev.image_ready,
              "percent": dev.percent_completed(), "log": list(logbuf.lines)[-60:]}
+        d["devices"] = _device_status()
         if dev.connected:
             i = dev.info
             d["camera"] = {"name": i.name, "size": [i.width, i.height], "pixel_um": i.pixel_um,
@@ -520,6 +609,21 @@ small{color:#666}
 <label><span>Location</span><input type="text" name="location" value="{{cfg.location}}"></label>
 <label><span>Bind address</span><input type="text" name="bind" value="{{cfg.bind}}"></label>
 <label><span>HTTP port</span><input type="number" name="alpaca_port" value="{{cfg.alpaca_port}}"></label>
+</fieldset>
+<fieldset><legend>Other devices <small>(move or switch real hardware - off by default)</small></legend>
+<input type="hidden" name="form_devices" value="1">
+<label><input type="checkbox" name="enable_telescope" {{'checked' if cfg.enable_telescope}}> Telescope / mount (port 4400)</label>
+<label><input type="checkbox" name="enable_focuser" {{'checked' if cfg.enable_focuser}}> Focuser (EAF)</label>
+<label><input type="checkbox" name="enable_switch" {{'checked' if cfg.enable_switch}}> Switch (power outputs, read-only unless allowed)</label>
+<label><input type="checkbox" name="switch_write" {{'checked' if cfg.switch_write}}> Allow power output changes</label>
+<label><span>Mount channel port</span><input type="number" name="mount_port" value="{{cfg.mount_port}}"></label>
+<label><span>Site latitude (blank = from Air)</span><input type="text" name="site_latitude" value="{{'' if cfg.site_latitude is none else cfg.site_latitude}}"></label>
+<label><span>Site longitude (blank = from Air)</span><input type="text" name="site_longitude" value="{{'' if cfg.site_longitude is none else cfg.site_longitude}}"></label>
+<label><span>Site elevation (m)</span><input type="text" name="site_elevation" value="{{cfg.site_elevation}}"></label>
+<label><span>Minimum slew altitude (deg)</span><input type="text" name="min_altitude" value="{{cfg.min_altitude}}"></label>
+<label><span>Focuser min position (blank = none)</span><input type="text" name="focuser_min" value="{{'' if cfg.focuser_min is none else cfg.focuser_min}}"></label>
+<label><span>Focuser max position (blank = none)</span><input type="text" name="focuser_max" value="{{'' if cfg.focuser_max is none else cfg.focuser_max}}"></label>
+<label><span>Power output keys (comma sep.)</span><input type="text" name="switch_keys" value="{{cfg.switch_keys|join(',')}}"></label>
 </fieldset><button type="submit">Save</button></form></div>
 <div><fieldset><legend>Status</legend>
 <div id="st">...</div>
@@ -531,13 +635,28 @@ small{color:#666}
 <button onclick="post('/setup/abort',{})">Abort</button>
 <div id="prog"></div>
 <p id="imgbox" hidden><img id="pv" alt="preview"><br><a href="/setup/last.fits">Download FITS</a></p>
-</fieldset></div></div>
+</fieldset>
+<fieldset><legend>Other devices</legend><div id="devs"><small>(none enabled)</small></div></fieldset></div></div>
 <h3>Log</h3><pre id="log"></pre>
 <script>
 const STATES=['Idle','Waiting','Exposing','Reading','Download','Error'];
 async function post(u,d){const r=await fetch(u,{method:'POST',body:new URLSearchParams(d)});
  const j=await r.json();if(!j.ok)alert(j.error);refresh()}
 let lastReady=false;
+const LBL={telescope:'Telescope',focuser:'Focuser',switch:'Switch'};
+function devHtml(k,v){
+ if(!v.enabled)return '';
+ let h='<p><b>'+LBL[k]+'</b>: '+(v.connected?'<span class="ok">connected</span>':'<span class="bad">not connected</span>');
+ if(k=='telescope'&&v.connected&&v.ra!==undefined)h+='<br>RA '+v.ra+' h, Dec '+v.dec+'&deg; &mdash; '+(v.slewing?'slewing':v.parked?'parked':'idle')+', tracking '+v.tracking;
+ if(k=='focuser'&&v.connected&&v.position!==undefined)h+='<br>position '+v.position+' / '+v.max_step+(v.moving?' (moving)':'');
+ if(k=='switch'&&v.outputs)h+='<br>'+v.outputs.map(o=>o.name+': '+(o.on?'ON '+o.value+'%':'off')+(o.writable?'':' (read-only)')).join('<br>');
+ if(v.error)h+='<br><span class="bad">'+v.error+'</span>';
+ h+='<br><button onclick="dev(\\''+k+'\\',\\'connect\\')">Connect</button><button onclick="dev(\\''+k+'\\',\\'disconnect\\')">Disconnect</button>';
+ if(k=='telescope')h+='<button onclick="dev(\\'telescope\\',\\'abort\\')">Abort slew</button>';
+ if(k=='focuser')h+='<button onclick="dev(\\'focuser\\',\\'halt\\')">Halt</button>';
+ return h+'</p>';}
+async function dev(d,a){const r=await fetch('/setup/device',{method:'POST',body:new URLSearchParams({device:d,action:a})});
+ const j=await r.json();if(!j.ok)alert(j.error);refresh()}
 async function refresh(){
  const s=await (await fetch('/setup/status')).json();
  let h=s.connected?'<b class="ok">Connected</b>':'<b class="bad">Not connected</b>';
@@ -550,6 +669,8 @@ async function refresh(){
  document.getElementById('prog').textContent=(s.state==2||s.state==4)?('Progress '+s.percent+'%'):'';
  if(s.image_ready&&!lastReady){pv.src='/setup/preview.png?'+Date.now();imgbox.hidden=false}
  lastReady=s.image_ready;
+ const dv=Object.entries(s.devices||{}).map(([k,v])=>devHtml(k,v)).join('');
+ document.getElementById('devs').innerHTML=dv||'<small>(none enabled - tick them under "Other devices" and Save)</small>';
  const L=document.getElementById('log');L.textContent=s.log.join('\\n');L.scrollTop=L.scrollHeight;}
 refresh();setInterval(refresh,1500);
 </script>"""
